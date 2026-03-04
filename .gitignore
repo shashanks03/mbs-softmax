@@ -1,0 +1,125 @@
+# Simulation and Verification
+*.vcd
+*.wdb
+*.fsdb
+*.vpd
+*.dump
+
+# Compilation and Object Files
+*.o
+*.obj
+*.so
+*.a
+*.lib
+
+# Simulation Artifacts
+sim/work
+sim/test_*
+sim/*.vvp
+sim/transcript
+sim/vsim.wdb
+sim/results/
+sim/.modelsim_*
+
+# Vivado Build Artifacts
+vivado_build/
+*.xpr
+*.rpt
+*.log
+*.jou
+*.runs/
+*.sim/
+*.srcs/
+.Xil/
+
+# Quartus Build Artifacts
+*.qpf
+*.qsf
+*.qws
+db/
+incremental_db/
+output_files/
+*.rpt
+*.pin
+
+# Synopsys Tool Files
+*.db
+*.ddc
+*.synplicity
+*.sprj
+work/
+
+# Mentor/Cadence Tools
+work_*
+xsim.dir/
+xvhdl.pb
+
+# Temporary Files
+*.tmp
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# IDE and Editor Files
+.vscode/
+.idea/
+*.sublime-workspace
+*.sublime-project
+*.code-workspace
+
+# Python Cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Documentation Build
+docs/_build/
+docs/.doctrees/
+
+# Design Database Files
+*.db
+*.lib
+*.lef
+*.gds
+*.gdsii
+
+# Netlist Files
+*.v.bak
+*.vhdl.bak
+*.syn
+*.vsf
+
+# Report Files (Build Generated)
+reports/
+design_summary.txt
+timing_report.txt
+
+# Lock Files
+*.lock
+
+# OS-Specific Files
+.DS_Store
+.Spotlight-V100
+.Trashes
+._*
+desktop.ini
+
+# Python Virtual Environments
+venv/
+env/
+ENV/
+
+# Build Outputs
+build/
+dist/
+*.egg-dist/
+
+# Keep These
+!sim/run_sim.sh
+!sim/run_all_tests.sh
+!rtl/**/*.v
+!testbench/**/*.v
+!docs/**/*.md
