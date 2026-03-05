@@ -1,322 +1,140 @@
-// ============================================================================
-// File: mbs_softmax_top.v
-// Description: Top-Level Module for MBS Softmax Accelerator
-//              Integrates pre-norm, log, and normalization stages into
-//              a complete softmax computation pipeline
-// Author: MBS Implementation Team
-// Date: 2025
-// ============================================================================
+// MBS Softmax Accelerator - Top Level
+// Implements N-cycle-end sequential architecture per IEEE paper
+// Hardware Architecture:
+//   - Two parallel Pre-Norm paths (normal and shifted)
+//   - N-cycle-end controller for iteration management
+//   - LOG unit for log computation
+//   - Two parallel Norm paths (normal and shifted)
+//
+// Input:
+//   clk        - Clock signal
+//   rst_n      - Active-low reset
+//   valid_in   - Input valid signal
+//   x_i        - Input value (32-bit signed, Q24.8 format)
+//   cycle_N    - Number of cycles (N)
+//
+// Output:
+//   valid_out  - Output valid signal
+//   prob_out   - Probability output (softmax result)
 
-`include "defines.v"
-
-module mbs_softmax_top #(
-    parameter WIDTH = `INPUT_WIDTH,
-    parameter NUM_ELEM = `NUM_ELEMENTS,
-    parameter LOG_NUM = `LOG_NUM_ELEM,
-    parameter FRAC_WIDTH = `FRAC_WIDTH
-) (
+module mbs_softmax_top (
     input  clk,
     input  rst_n,
-    
-    // ========================================================================
-    // Data Input Interface
-    // ========================================================================
-    input  [WIDTH-1:0] data_in [NUM_ELEM-1:0],
     input  valid_in,
-    output ready_in,
+    input  signed [31:0] x_i,
+    input  [7:0] cycle_N,
     
-    // ========================================================================
-    // Data Output Interface
-    // ========================================================================
-    output [WIDTH-1:0] data_out [NUM_ELEM-1:0],
     output valid_out,
-    input  ready_out,
-    
-    // ========================================================================
-    // Debug and Control Signals
-    // ========================================================================
-    output [2:0] current_stage,
-    output [WIDTH-1:0] debug_max_val,
-    output [WIDTH-1:0] debug_sum_val,
-    output error_flag,
-    output [4:0] error_code,
-    output [31:0] perf_cycles,
-    output [31:0] perf_throughput
+    output signed [31:0] prob_out
 );
 
-    // ========================================================================
-    // Internal Pipeline Signals
-    // ========================================================================
+    // Pre-Norm stage outputs (both paths)
+    wire signed [31:0] max_curr_1, max_curr_2;
+    wire signed [31:0] sum1_1, sum1_2;
+    wire signed [31:0] sum2_1, sum2_2;
     
-    // Stage 1: Pre-normalization outputs
-    wire [WIDTH-1:0] prenorm_data [NUM_ELEM-1:0];
-    wire prenorm_valid;
-    wire prenorm_ready;
-    wire [WIDTH-1:0] prenorm_max;
-    wire prenorm_overflow;
-    wire prenorm_underflow;
+    // N-cycle-end controller outputs
+    wire valid_ncycle;
+    wire signed [31:0] max_N, max_2N;
+    wire signed [31:0] sum1_N, sum2_N;
     
-    // Stage 2: Log approximation outputs
-    wire [WIDTH-1:0] log_data [NUM_ELEM-1:0];
-    wire log_valid;
-    wire log_ready;
-    wire [WIDTH-1:0] log_max;
-    wire [WIDTH-1:0] log_min;
-    wire log_sat;
+    // LOG unit output
+    wire valid_log;
+    wire signed [31:0] log_result;
     
-    // Stage 3: Normalization outputs
-    wire [WIDTH-1:0] norm_data [NUM_ELEM-1:0];
-    wire norm_valid;
-    wire norm_ready;
-    wire [WIDTH-1:0] norm_sum;
-    wire norm_underflow;
-    wire [WIDTH-1:0] norm_error;
+    // Norm stage outputs
+    wire valid_norm;
+    wire signed [31:0] prob_result;
     
-    // Control signals for each stage
-    wire stage1_busy, stage2_busy, stage3_busy;
+    // Pipeline registers for max values
+    reg signed [31:0] max_prev_1;
+    reg signed [31:0] max_prev_2;
     
-    // Error tracking
-    reg [4:0] error_code_reg;
-    reg error_flag_reg;
-    
-    // Performance counters
-    reg [31:0] cycle_counter;
-    reg [31:0] transaction_counter;
-    reg [2:0] stage_encoding;
-    
-    integer i;
-    
-    // ========================================================================
-    // Stage 1: Pre-Normalization Unit
-    // ========================================================================
-    
-    prenorm_unit #(
-        .WIDTH(WIDTH),
-        .NUM_ELEM(NUM_ELEM),
-        .LOG_NUM(LOG_NUM)
-    ) u_prenorm (
-        .clk(clk),
-        .rst_n(rst_n),
-        .data_in(data_in),
-        .valid_in(valid_in),
-        .ready_in(ready_in),
-        .data_out(prenorm_data),
-        .valid_out(prenorm_valid),
-        .ready_out(prenorm_ready),
-        .max_value(prenorm_max),
-        .overflow_flag(prenorm_overflow),
-        .underflow_flag(prenorm_underflow)
-    );
-    
-    // ========================================================================
-    // Stage 2: Log Approximation Unit
-    // ========================================================================
-    
-    log_unit #(
-        .WIDTH(WIDTH),
-        .NUM_ELEM(NUM_ELEM),
-        .FRAC_WIDTH(FRAC_WIDTH),
-        .NUM_SEGMENTS(`LOG_SEGMENTS),
-        .LUT_WIDTH(`LUT_WIDTH)
-    ) u_log (
-        .clk(clk),
-        .rst_n(rst_n),
-        .data_in(prenorm_data),
-        .valid_in(prenorm_valid),
-        .ready_in(prenorm_ready),
-        .data_out(log_data),
-        .valid_out(log_valid),
-        .ready_out(log_ready),
-        .max_log(log_max),
-        .min_log(log_min),
-        .sat_flag(log_sat)
-    );
-    
-    // ========================================================================
-    // Stage 3: Normalization Unit
-    // ========================================================================
-    
-    norm_unit #(
-        .WIDTH(WIDTH),
-        .NUM_ELEM(NUM_ELEM),
-        .LOG_NUM(LOG_NUM),
-        .FRAC_WIDTH(FRAC_WIDTH)
-    ) u_norm (
-        .clk(clk),
-        .rst_n(rst_n),
-        .data_in(log_data),
-        .valid_in(log_valid),
-        .ready_in(log_ready),
-        .data_out(norm_data),
-        .valid_out(norm_valid),
-        .ready_out(ready_out),
-        .sum_value(norm_sum),
-        .underflow_flag(norm_underflow),
-        .error_margin(norm_error)
-    );
-    
-    // ========================================================================
-    // Connect Final Output
-    // ========================================================================
-    
-    assign data_out = norm_data;
-    assign valid_out = norm_valid;
-    
-    // ========================================================================
-    // Debug Output: Current Stage Identification
-    // ========================================================================
-    
+    // Initialize max buffers
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            stage_encoding <= `STAGE_IDLE;
-        end else begin
-            if (valid_in && ready_in) begin
-                stage_encoding <= `STAGE_PRENORM;
-            end else if (prenorm_valid && prenorm_ready) begin
-                stage_encoding <= `STAGE_LOG;
-            end else if (log_valid && log_ready) begin
-                stage_encoding <= `STAGE_NORM;
-            end else begin
-                stage_encoding <= `STAGE_IDLE;
-            end
+            max_prev_1 <= 32'h80_00_00_00;  // Most negative value
+            max_prev_2 <= 32'h80_00_00_00;
+        end else if (valid_ncycle) begin
+            max_prev_1 <= max_curr_1;
+            max_prev_2 <= max_curr_2;
         end
     end
     
-    assign current_stage = stage_encoding;
-    
-    // ========================================================================
-    // Debug Outputs: Maximum and Sum Values
-    // ========================================================================
-    
-    assign debug_max_val = prenorm_max;
-    assign debug_sum_val = norm_sum;
-    
-    // ========================================================================
-    // Error Detection and Reporting
-    // ========================================================================
-    
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            error_flag_reg <= 1'b0;
-            error_code_reg <= `ERR_NONE;
-        end else begin
-            // Detect various error conditions
-            error_code_reg <= `ERR_NONE;
-            error_flag_reg <= 1'b0;
-            
-            // Check for overflow in pre-norm stage
-            if (prenorm_overflow) begin
-                error_code_reg <= `ERR_OVERFLOW;
-                error_flag_reg <= 1'b1;
-            end
-            
-            // Check for underflow in normalization stage
-            if (norm_underflow) begin
-                error_code_reg <= `ERR_UNDERFLOW;
-                error_flag_reg <= 1'b1;
-            end
-            
-            // Check for saturation in log stage
-            if (log_sat && log_valid) begin
-                error_code_reg <= `ERR_OVERFLOW;
-                error_flag_reg <= 1'b1;
-            end
-            
-            // Check for significant probability sum error
-            if (norm_error > {{(FRAC_WIDTH-3){1'b1}}, {3{1'b0}}}) begin
-                error_code_reg <= `ERR_UNDERFLOW;
-                error_flag_reg <= 1'b1;
-            end
-        end
-    end
-    
-    assign error_flag = error_flag_reg;
-    assign error_code = error_code_reg;
-    
-    // ========================================================================
-    // Performance Counters
-    // ========================================================================
-    
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            cycle_counter <= 32'b0;
-            transaction_counter <= 32'b0;
-        end else begin
-            // Increment cycle counter
-            cycle_counter <= cycle_counter + 1;
-            
-            // Count completed transactions
-            if (valid_out && ready_out) begin
-                transaction_counter <= transaction_counter + 1;
-            end
-        end
-    end
-    
-    assign perf_cycles = cycle_counter;
-    assign perf_throughput = transaction_counter;
-    
-    // ========================================================================
-    // Assertions (Simulation Only)
-    // ========================================================================
-    
-    `ifdef ENABLE_ASSERTIONS
+    // ===== STAGE 1: PRE-NORM (Path 1 - Normal) =====
+    prenorm_unit prenorm_1 (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .x_i        (x_i),
+        .shifted_en (1'b0),
+        .max_prev   (max_prev_1),
         
-        // Verify valid/ready handshaking
-        wire valid_ready_check = !(valid_in && !ready_in && !prenorm_valid);
-        
-        always @(posedge clk) begin
-            // Check that pipeline doesn't deadlock
-            assert (valid_ready_check || !valid_in)
-                else $display("WARNING: Pipeline flow control violation at cycle %d", cycle_counter);
-        end
-        
-        // Verify that output probabilities are valid
-        always @(posedge clk) begin
-            if (valid_out && ready_out) begin
-                for (int i = 0; i < NUM_ELEM; i = i + 1) begin
-                    // Each probability should be in [0, 1]
-                    assert (~data_out[i][WIDTH-1])
-                        else $display("ERROR: Invalid probability sign at index %d, value=%h", 
-                                    i, data_out[i]);
-                end
-            end
-        end
-    `endif
+        .max_curr   (max_curr_1),
+        .sum1_out   (sum1_1),
+        .sum2_out   (sum2_1)
+    );
     
-    // ========================================================================
-    // Simulation Debug Information
-    // ========================================================================
+    // ===== STAGE 1: PRE-NORM (Path 2 - Shifted) =====
+    wire signed [31:0] x_2i = {x_i[30:0], 1'b0};  // 2 * x_i
     
-    `ifdef DEBUG_LOG
-        always @(posedge clk) begin
-            if (valid_in && ready_in) begin
-                $display("[%t] MBS Softmax: Input accepted at cycle %d", 
-                         $time, cycle_counter);
-                for (i = 0; i < NUM_ELEM; i = i + 1) begin
-                    $display("  input[%d] = %h", i, data_in[i]);
-                end
-            end
-            
-            if (prenorm_valid && prenorm_ready) begin
-                $display("[%t] Pre-norm complete: max=%h", $time, prenorm_max);
-            end
-            
-            if (valid_out && ready_out) begin
-                $display("[%t] Output ready at cycle %d", $time, cycle_counter);
-                for (i = 0; i < NUM_ELEM; i = i + 1) begin
-                    $display("  output[%d] = %h", i, data_out[i]);
-                end
-            end
-            
-            if (error_flag_reg) begin
-                $display("[ERROR] MBS Error at cycle %d: error_code = %h", 
-                         cycle_counter, error_code_reg);
-            end
-        end
-    `endif
+    prenorm_unit prenorm_2 (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .x_i        (x_2i),
+        .shifted_en (1'b1),
+        .max_prev   (max_prev_2),
+        
+        .max_curr   (max_curr_2),
+        .sum1_out   (sum1_2),
+        .sum2_out   (sum2_2)
+    );
+    
+    // ===== N-CYCLE-END CONTROLLER =====
+    ncycle_end_controller ncycle_ctrl (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .valid_in   (valid_in),
+        .cycle_N    (cycle_N),
+        .max_i      (max_curr_1),
+        .max_i_prev (max_prev_1),
+        .sum1_i     (sum1_1),
+        .sum2_i     (sum2_1),
+        
+        .valid_out  (valid_ncycle),
+        .max_N      (max_N),
+        .max_2N     (max_2N),
+        .sum1_N     (sum1_N),
+        .sum2_N     (sum2_N)
+    );
+    
+    // ===== LOG UNIT =====
+    log_unit log_inst (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .valid_in  (valid_ncycle),
+        .sum1_N    (sum1_N),
+        .sum2_N    (sum2_N),
+        
+        .valid_out (valid_log),
+        .log_out   (log_result)
+    );
+    
+    // ===== NORM UNIT =====
+    norm_unit norm_inst (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .valid_in  (valid_log),
+        .x_i       (x_i),
+        .max_N     (max_N),
+        .max_2N    (max_2N),
+        .log_out   (log_result),
+        
+        .valid_out (valid_norm),
+        .prob_out  (prob_result)
+    );
+    
+    // Output assignment
+    assign valid_out = valid_norm;
+    assign prob_out = prob_result;
 
 endmodule
-
-// ============================================================================
-// End of mbs_softmax_top.v
-// ============================================================================

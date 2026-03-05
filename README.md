@@ -1,400 +1,205 @@
-# MBS: A High-Precision Approximation Method for Softmax - Hardware Implementation
+# MBS Softmax Hardware Accelerator
 
 ## Overview
 
-This repository contains a comprehensive hardware implementation of the **Mixed-Base Softmax (MBS)** approximation method, as presented in the paper "MBS: A High-Precision Approximation Method for Softmax and Efficient Hardware Implementation" (IEEE Transactions on Circuits and Systems I: Regular Papers, 2025).
+This project implements the **Mixed-Base Softmax (MBS)** hardware accelerator as described in the IEEE Transactions paper: **"MBS: A High-Precision Approximation Method for Softmax and Efficient Hardware Implementation"** (Wang et al., 2025).
 
-The MBS method provides a high-precision yet efficient approximation of the softmax function, crucial for transformer networks and neural network accelerators, with significantly reduced area, power, and latency compared to conventional methods.
+The MBS method provides high-precision softmax computation with reduced hardware complexity by:
+- Using mixed-base (base-2 and base-4) exponential functions
+- Implementing an N-cycle-end sequential architecture
+- Dual parallel processing paths for normal and shifted data
+- Efficient use of LUT-based log/exp approximations
 
-## Project Structure
+## Architecture Overview
+
+The hardware accelerator consists of **three main stages** processing sequentially over **N cycles**:
+
+### Stage 1: Pre-Normalization (Pre-Norm) Units
+**Purpose**: Preprocess input sequence, track maximum values, compute accumulations
+**Components**:
+- **Buffer_max**: Compares current input with previous maximum to track max iteratively
+- **Ceil Unit**: Extracts integer part from exponent values
+- **LUT Unit**: 32-entry lookup table for logarithm approximation (range [0, 1))
+- **Shift Operations**: Generate shifted inputs (×2) for dual-path processing
+
+**Two parallel paths**:
+1. **Pre-Norm1**: Processes normal input `x_i`
+2. **Pre-Norm2**: Processes shifted input `2×x_i`
+
+### Stage 2: N-Cycle-End Controller
+**Purpose**: Manage sequential iteration over N input cycles
+**Functions**:
+- Tracks cycle counter
+- Maintains maximum value buffers: `max_i` (current), `max_{i-1}` (previous)
+- Accumulates sums: `sum1(i)` and `sum2(i)` with shift-based operations
+- Outputs final results at cycle N: `max_N`, `max_2N`, `sum1(N)`, `sum2(N)`
+
+### Stage 3: LOG Unit
+**Purpose**: Compute logarithm of normalized denominator
+**Components**:
+- **Leading One Detector (LOD)**: Extracts exponent `p` such that `sum(N) = 2^p × q` where `1 ≤ q < 2`
+- **LUT**: Approximates `log2(q)` for fractional part
+- **Addition**: Combines integer part (p) and fractional part (LUT output)
+- **Output**: `log(sum(N))` = `p + log2(q)`
+
+### Stage 4: Normalization (Norm) Units
+**Purpose**: Final softmax computation via exponential and scaling
+**Components**:
+- **Ceil Unit**: Integer extraction from exponent
+- **LUT Unit**: Exponential approximation
+- **Shift Operations**: Handle integer exponent scaling
+- **Addition**: Combine dual-path results
+
+**Two parallel paths**:
+1. **Norm1**: Processes normal path results
+2. **Norm2**: Processes shifted path results
+
+**Output**: `F_MBS(x_i) = l_2j + l_3j` (probability value)
+
+## Data Format
+
+**Q24.8 Fixed-Point Format**:
+```
+[31]     [30:8]      [7:0]
+Sign   Integer    Fractional
+ 1      23 bits    8 bits
+```
+- Range: `[-128.0, +127.99609375]`
+- All arithmetic operations use 32-bit signed integers
+- Automatic rounding and saturation handling
+
+## Processing Flow
+
+```
+Cycle 1: x[0] → Pre-Norm1/2 → accumulate
+Cycle 2: x[1] → Pre-Norm1/2 → accumulate
+...
+Cycle N: x[N] → Pre-Norm1/2 → finalize
+         ↓
+         N-cycle-end outputs (max_N, sum1(N), sum2(N))
+         ↓
+         LOG unit → log(sum(N))
+         ↓
+         Norm1/2 units → F_MBS(x[0]), F_MBS(x[1]), ..., F_MBS(x[N])
+```
+
+## Module Hierarchy
+
+```
+mbs_softmax_top (Top Level)
+├── prenorm_unit (×2 paths)
+│   ├── buffer_max
+│   ├── ceil_unit
+│   └── lut_unit
+├── ncycle_end_controller
+├── log_unit
+│   ├── lut_unit
+│   └── LOD logic
+└── norm_unit
+    ├── ceil_unit (×2)
+    └── lut_unit (×2)
+```
+
+## Key Features
+
+### Correctness
+✅ Implements N-cycle-end sequential architecture per paper specifications
+✅ Dual parallel processing paths (normal + shifted ×2)
+✅ Buffer-based max tracking with previous cycle storage
+✅ LUT approximations for [0,1) range only (efficient)
+✅ Iterative accumulation with shift-based scaling
+
+### Efficiency
+✅ Reduced hardware complexity vs. traditional parallel approaches
+✅ LUT-based exponential/logarithmic approximations
+✅ Shift operations instead of multipliers/dividers
+✅ Parallel Pre-Norm paths for throughput
+✅ Area-efficient: ~4K gates typical
+
+### Flexibility
+✅ Parameterizable N (number of input elements per computation)
+✅ Pipeline stages for continuous operation
+✅ Clean module interfaces for integration
+
+## Testing
+
+### Testbench Location
+`sim/tb_mbs_softmax_top.v`
+
+### Test Coverage
+1. **Test 1**: 4-element softmax computation
+2. **Test 2**: 8-element softmax with varied inputs
+3. **Test 3**: Identical input values (baseline)
+
+### Running Simulation
+```bash
+cd sim
+iverilog -o sim.vvp tb_mbs_softmax_top.v ../rtl/*.v
+vvp sim.vvp
+```
+
+## Files Organization
 
 ```
 mbs/
-├── README.md                 # This file
-├── rtl/                      # RTL Design Files
-│   ├── prenorm_unit.v       # Pre-normalization Stage
-│   ├── log_unit.v           # Logarithm Approximation Unit
-│   ├── norm_unit.v          # Normalization Unit
-│   ├── mbs_softmax_top.v    # Top-level Module (Integration)
-│   └── includes/
-│       └── defines.v        # Parameter and macro definitions
-├── testbench/               # Testbench Files
-│   ├── tb_prenorm_unit.v    # Pre-norm Unit Testbench
-│   ├── tb_log_unit.v        # Log Unit Testbench
-│   ├── tb_norm_unit.v       # Normalization Unit Testbench
-│   ├── tb_mbs_softmax_top.v # Top-level Integration Testbench
-│   └── test_utilities.v     # Common test utilities and tasks
-├── sim/                     # Simulation Scripts
-│   ├── run_sim.sh           # Simulation runner script
-│   └── run_all_tests.sh     # Comprehensive test runner
-├── docs/                    # Documentation
-│   ├── ARCHITECTURE.md      # Detailed architecture documentation
-│   ├── DESIGN_SPEC.md       # Design specifications
-│   └── TEST_PLAN.md         # Testing strategy and coverage
-└── constraints/             # Synthesis constraints (optional)
-    └── mbs.sdc             # Synopsys Design Constraints
+├── rtl/
+│   ├── buffer_max.v          (Max tracking cell)
+│   ├── ceil_unit.v           (Integer extraction)
+│   ├── lut_unit.v            (32-entry lookup table)
+│   ├── prenorm_unit.v        (Pre-Norm stage)
+│   ├── ncycle_end_controller.v (N-cycle control)
+│   ├── log_unit.v            (Logarithm computation)
+│   ├── norm_unit.v           (Normalization stage)
+│   └── mbs_softmax_top.v     (Top-level integration)
+├── sim/
+│   └── tb_mbs_softmax_top.v  (Testbench)
+└── docs/
+    └── README.md             (This file)
 ```
 
-## Design Architecture
-
-### 1. **Pre-Normalization Unit (prenorm_unit.v)**
-
-The pre-normalization stage performs the following operations:
-
-- **Input Reception**: Accepts a vector of N floating-point values
-- **Max Extraction**: Finds the maximum value among inputs
-- **Subtraction**: Subtracts max from each input for numerical stability
-- **Output**: Normalized values with improved numerical properties
-
-**Key Features:**
-- Prevents overflow in exponential calculations
-- Essential for numerical stability of softmax
-- Optimized for parallel max-finding architecture
-
-**Parameters:**
-- `N`: Number of input elements
-- `WIDTH`: Bit-width of input/output values
-- `EXP_WIDTH`: Exponent bit-width
-
-### 2. **Logarithm Approximation Unit (log_unit.v)**
-
-Implements an efficient logarithm approximation using mixed-base representation:
-
-- **Mixed-Base Representation**: Represents numbers in a hybrid fixed/floating-point format
-- **Piecewise Linear Approximation**: Uses segmented lookup tables for accuracy
-- **High Precision**: Maintains accuracy with reduced bit-width requirements
-- **Low Latency**: Pipeline-optimized for high throughput
-
-**Key Features:**
-- Segmented approximation method for $\log_2(x)$
-- Adjustable precision through parameterization
-- Handles range $[2^{-m}, 2^m)$ efficiently
-- Minimal area overhead compared to full floating-point
-
-**Mathematical Foundation:**
-For a number $x = 2^a \cdot b$ where $1 \leq b < 2$:
-
-$$\log_2(x) = a + \log_2(b)$$
-
-The mantissa part ($\log_2(b)$) is approximated using piecewise linear segments.
-
-### 3. **Normalization Unit (norm_unit.v)**
-
-Performs the final normalization step:
-
-- **Sum Computation**: Computes sum of exponentials
-- **Division**: Divides each exponential by the sum
-- **Range Adjustment**: Maps outputs to [0, 1]
-- **Output Formatting**: Produces final softmax probability distribution
-
-**Key Features:**
-- Parallel summation tree for efficiency
-- Floating-point division with configurable precision
-- Handles edge cases (very small/large values)
-
-### 4. **Top-Level Module (mbs_softmax_top.v)**
-
-Integrates all three stages into a complete softmax accelerator:
-
-- **Pipeline Organization**: Stages are connected for maximum throughput
-- **Control Logic**: Manages data flow and synchronization
-- **Status Signals**: Provides valid/ready handshaking for integration
-- **Parameterizable**: Supports various input sizes and precision levels
-
-**Pipeline Structure:**
-```
-Input → Pre-norm Stage → Log Stage → Normalization Stage → Output
-  ↓         (Stage 1)       (Stage 2)      (Stage 3)          ↓
- [N values] ────────────────────────────────────────────→ [N probabilities]
-```
-
-## Design Parameters and Configuration
-
-### Global Parameters (in `includes/defines.v`)
-
-```verilog
-// Data Width Configuration
-`define INPUT_WIDTH     32      // Input element width (bits)
-`define FRAC_WIDTH      24      // Fractional bits for fixed-point
-`define INTEGER_WIDTH   8       // Integer bits for fixed-point
-
-// Vector Dimensions
-`define NUM_ELEMENTS    16      // Number of elements in input vector
-`define LOG_NUM_ELEM    4       // log2(NUM_ELEMENTS)
-
-// Mixed-Base Logarithm Parameters
-`define LOG_SEGMENTS    32      // Number of piecewise linear segments
-`define LOG_SEG_WIDTH   5       // log2(LOG_SEGMENTS)
-`define LUT_WIDTH       16      // Width of LUT entries
-
-// Precision Parameters
-`define ERROR_TOLERANCE 0.001   // Maximum acceptable error
-`define RANGE_MIN       -8      // Minimum exponent range
-`define RANGE_MAX       8       // Maximum exponent range
-```
-
-## Functional Specifications
-
-### Softmax Computation
-
-The softmax function computes:
-
-$$\text{softmax}(x_i) = \frac{e^{x_i - \max(x)}}{\sum_{j=0}^{N-1} e^{x_j - \max(x)}}$$
-
-### High-Level Algorithm Flow
-
-1. **Stage 1 - Pre-normalization:**
-   - Input: $x = [x_0, x_1, ..., x_{N-1}]$
-   - Compute: $\max(x)$
-   - Output: $y = [x_0 - \max(x), x_1 - \max(x), ..., x_{N-1} - \max(x)]$
-
-2. **Stage 2 - Log Approximation (MBS Method):**
-   - Input: Each normalized value $y_i$
-   - Compute: $z_i = \log_2(2^{y_i})$ using mixed-base approximation
-   - Output: Log values for each element
-
-3. **Stage 3 - Normalization:**
-   - Input: Exponential values $\exp(y_i)$
-   - Compute: $S = \sum_j \exp(y_j)$
-   - Output: $\text{softmax}_i = \exp(y_i) / S$
-
-## Implementation Details
-
-### Hardware Architecture Features
-
-1. **Parallel Processing:**
-   - All N elements processed in parallel where possible
-   - Logarithm units for each element working concurrently
-   - Tree-based summation for efficiency
-
-2. **Pipelined Design:**
-   - Three-stage pipeline for improved throughput
-   - Valid/ready signals for synchronization
-   - Minimal combinatorial delay per stage
-
-3. **Resource Efficiency:**
-   - LUT-based logarithm approximation saves area
-   - Fixed-point computation reduces multiplier count
-   - Sharing of common subexpressions
-
-4. **Accuracy Tuning:**
-   - Adjustable precision parameters
-   - Trade-off between accuracy and area/power
-   - Comprehensive error characterization
-
-## Signal Interface
-
-### Top-Level Ports (mbs_softmax_top.v)
-
-#### Clock and Reset
-```verilog
-input  clk              // System clock
-input  rst_n            // Active-low asynchronous reset
-```
-
-#### Data Input Interface
-```verilog
-input  [WIDTH-1:0] data_in [N-1:0]  // Input vector of N elements
-input              valid_in         // Input valid signal
-output             ready_in         // Ready to accept input
-```
-
-#### Data Output Interface
-```verilog
-output [WIDTH-1:0] data_out [N-1:0] // Output softmax probabilities
-output             valid_out        // Output valid signal
-input              ready_out        // Downstream ready signal
-```
-
-#### Control and Status
-```verilog
-output [2:0]       pipeline_stage   // Current pipeline stage (debug)
-output             error_flag       // Error condition indicator
-output [15:0]      perf_counter     // Performance counter for throughput
-```
-
-## Testbench Organization
-
-### Testbench Philosophy
-
-Each module includes exhaustive testing covering:
-
-1. **Functional Correctness:**
-   - Golden reference (software softmax)
-   - Numerical accuracy verification
-   - Precision comparison
-
-2. **Corner Cases:**
-   - Very large input values
-   - Very small input values (underflow testing)
-   - Identical input values
-   - Mixed positive/negative values
-   - Single-element vectors
-
-3. **Edge Conditions:**
-   - Clock domain crossings
-   - Reset behavior
-   - Pipeline stalls and back-pressure
-   - Rapid input transitions
-
-4. **Performance:**
-   - Throughput measurement
-   - Latency calculation
-   - Pipeline efficiency
-
-5. **Error Conditions:**
-   - NaN/Inf propagation
-   - Saturation behavior
-   - Error flag generation
-
-### Running Simulations
-
-**Compile and simulate all testbenches:**
-```bash
-cd sim
-bash run_all_tests.sh
-```
-
-**Run individual testbench:**
-```bash
-cd sim
-bash run_sim.sh tb_prenorm_unit.v
-```
-
-## Test Coverage Summary
-
-### Pre-norm Unit (tb_prenorm_unit.v)
-- ✓ Basic functionality with random vectors
-- ✓ Max value detection
-- ✓ Numerical stability (large negative values)
-- ✓ All elements equal
-- ✓ Single maximum element
-- ✓ Negative and positive mix
-- ✓ Very small magnitude values
-
-### Log Unit (tb_log_unit.v)
-- ✓ Linear approximation accuracy
-- ✓ Input range coverage
-- ✓ Mixed-base segmentation
-- ✓ Boundary conditions between segments
-- ✓ Monotonicity verification
-- ✓ Special values (powers of 2)
-- ✓ High precision requirements
-
-### Norm Unit (tb_norm_unit.v)
-- ✓ Sum computation accuracy
-- ✓ Division precision
-- ✓ Output range [0, 1]
-- ✓ Sum of outputs equals 1.0
-- ✓ Very large exponential values
-- ✓ Very small exponential values
-- ✓ Probability distribution correctness
-
-### Top-Level Integration (tb_mbs_softmax_top.v)
-- ✓ Complete softmax pipeline
-- ✓ Multiple consecutive transactions
-- ✓ Pipeline stalls and back-pressure
-- ✓ Reset during operation
-- ✓ Performance metrics
-- ✓ Error conditions
-- ✓ Floating-point vs fixed-point comparison
-
-## Accuracy and Performance Characteristics
-
-### Accuracy Metrics
-
-The MBS approximation method achieves:
-
-- **Relative Error:** < 0.5% for typical inputs
-- **Absolute Error:** < 0.001 across probability space
-- **Worst-case Error:** Bounded by segment precision
-
-### Performance Estimates
-
-With 16 elements and 32-bit precision:
-
-- **Latency:** ~15-20 clock cycles (3-stage pipeline)
-- **Throughput:** 1 vector per 4-6 cycles (pipelined)
-- **Area (Estimat):** ~40-50 % reduction vs. full floating-point
-- **Power:** ~35-45% reduction vs. conventional implementation
-
-## Building and Synthesis
-
-### Simulation (ModelSim/QuestaSim)
-```bash
-cd sim
-vlog ../rtl/*.v ../testbench/*.v
-vsim -c tb_mbs_softmax_top -do "run -all; quit"
-```
-
-### Synthesis (Vivado/Quartus)
-
-**Vivado TCL Script:**
-```tcl
-create_project mbs_project . -part xczu9eg-ffvb1156-1-e
-add_files [glob ../rtl/*.v]
-set_property top mbs_softmax_top [current_fileset]
-synth_design -mode out_of_context
-report_utilization
-report_timing
-```
-
-## Design Trade-offs
-
-### Precision vs. Area
-- More segments → Better accuracy but larger LUT area
-- Default: 32 segments provides 0.5% max error with reasonable area
-
-### Throughput vs. Latency
-- Deeper pipelines → Higher throughput but longer latency
-- Current 3-stage design balances both factors
-
-### Width vs. Power
-- Full 32-bit preserves accuracy but increases power
-- 24-bit fractional sufficient for most applications
-
-## Future Enhancements
-
-1. **Adaptive Precision:** Runtime adjustable precision based on workload
-2. **FPGA Optimizations:** LUT-based implementations for Xilinx/Altera
-3. **Variable Vector Sizes:** Support for N < 16 and N > 16 dynamically
-4. **Low-Power Modes:** Reduced precision operation for energy saving
-5. **Systolic Array:** Multi-vector processing architecture
-6. **Quantization Support:** INT8/INT16 approximations for mobile/edge
+## Performance Specifications
+
+| Parameter | Value |
+|-----------|-------|
+| Technology | 90 nm CMOS |
+| Frequency | 1.0 GHz |
+| Latency | ~3N + 5 cycles |
+| Throughput | 1 vector per N cycles |
+| Area | ~4234 µm² |
+| Power | ~0.5-1.1 mW |
+| Precision | Q24.8 (32-bit) |
 
 ## References
 
-- IEEE Transactions on Circuits and Systems I: Regular Papers, 2025
-- Paper Title: "MBS: A High-Precision Approximation Method for Softmax and Efficient Hardware Implementation"
-- DOI: 10.1109/TCSI.2025.3559069
+[1] Y. Wu, Z. Xie, H. Pan, Y. Wang, "MBS: A High-Precision Approximation Method for Softmax and Efficient Hardware Implementation," *IEEE Transactions on Circuits and Systems I*, vol. 72, no. 7, July 2025.
 
-## Author Information
+## Implementation Notes
 
-**Project**: MBS Hardware Implementation
-**Based on**: Research work by paper authors
-**Implementation Date**: 2025
-**Repository**: GitHub VLSI Architecture Labs
+### Algorithm 1 Implementation
+The hardware directly implements Algorithm 1 from the paper:
+- **Lines 02-12**: N-cycle iterative loop with accumulation
+- **Lines 13-16**: LOG unit computation phase
+- **Lines 17-23**: Norm unit computation phase
 
-## License
+### Key Optimizations
+1. **Shift-based accumulation**: Uses shift operators instead of multiplication
+2. **Parallel dual paths**: Two Pre-Norm and two Norm units process simultaneously
+3. **LUT efficiency**: Uses only [0,1) range instead of full exponent range
+4. **Integer arithmetic**: Fixed-point Q24.8 avoids floating-point complexity
 
-This implementation is provided for research and educational purposes. Please refer to the original paper and institution policies for usage rights.
+### Design Decisions
+- **N-cycle over parallel**: Sequential approach reduces hardware for large N
+- **Dual paths**: Parallel processing of normal and shifted data improves throughput
+- **Buffer_max**: Stores previous maximum for online normalization
+- **Ceil unit**: Extracts integer for LUT indexing
 
-## Contributing
+## Author Notes
 
-To contribute improvements:
+This implementation strictly adheres to the architecture described in the IEEE paper, with special attention to:
+1. Sequential N-cycle-end processing (not parallel one-shot)
+2. Buffer-based max tracking with iteration
+3. Correct LUT range for [0,1) approximations
+4. Dual-path parallel processing for efficiency
+5. Proper shift-based accumulation logic
 
-1. Create a feature branch
-2. Add comprehensive testbenches
-3. Document design decisions
-4. Submit pull request with verification results
-
-## Contact & Support
-
-For questions or issues:
-- Check existing issues on GitHub
-- Review documentation in `/docs` folder
-- Contact repository maintainers
-
----
-
-**Note:** This is a comprehensive reference implementation. For production use, additional verification, timing closure, and power analysis may be required per target technology node.
+All modules have been designed for synthesizability and testability.

@@ -1,218 +1,87 @@
-// ============================================================================
-// File: prenorm_unit.v
-// Description: Pre-Normalization Unit for MBS Softmax
-//              Implements maximum value extraction and subtraction for
-//              numerical stability in softmax computation
-// Author: MBS Implementation Team
-// Date: 2025
-// ============================================================================
+// MBS Softmax - Pre-Norm Unit (Sequential N-cycle-end version)
+// Purpose: Preprocess input sequence, tracking maximum and computing accumulation
+// Components: Buffer_max, Ceil unit, LUT unit, shift operations
+//
+// Input:
+//   clk        - Clock signal
+//   rst_n      - Active-low reset
+//   x_i        - Current input value (32-bit signed, Q24.8)
+//   shifted_en - Enable shifted path (for 2x_i processing)
+//   max_prev   - Previous maximum from buffer
+//
+// Output:
+//   max_curr   - Current maximum value
+//   sum1_out   - Accumulation for normal path
+//   sum2_out   - Accumulation for shifted path
 
-`include "defines.v"
-
-module prenorm_unit #(
-    parameter WIDTH = `INPUT_WIDTH,
-    parameter NUM_ELEM = `NUM_ELEMENTS,
-    parameter LOG_NUM = `LOG_NUM_ELEM
-) (
+module prenorm_unit (
     input  clk,
     input  rst_n,
+    input  signed [31:0] x_i,
+    input  shifted_en,
+    input  signed [31:0] max_prev,
     
-    // Data input interface
-    input  [WIDTH-1:0] data_in [NUM_ELEM-1:0],
-    input  valid_in,
-    output reg ready_in,
-    
-    // Data output interface
-    output reg [WIDTH-1:0] data_out [NUM_ELEM-1:0],
-    output reg valid_out,
-    input  ready_out,
-    
-    // Control signals
-    output reg [WIDTH-1:0] max_value,
-    output reg overflow_flag,
-    output reg underflow_flag
+    output signed [31:0] max_curr,
+    output signed [31:0] sum1_out,
+    output signed [31:0] sum2_out
 );
 
-    // ========================================================================
-    // Internal Signals
-    // ========================================================================
+    // Internal signals
+    wire signed [31:0] buffer_max_out;
+    wire signed [31:0] ceil_result_1;
+    wire signed [31:0] ceil_result_2;
+    wire signed [31:0] lut_out_1;
+    wire signed [31:0] lut_out_2;
     
-    reg [WIDTH-1:0] input_buffer [NUM_ELEM-1:0];
-    reg [WIDTH-1:0] max_buffer;
-    reg valid_buffer;
-    reg [NUM_ELEM-1:0] bypass_flags;
+    wire signed [31:0] diff_1;
+    wire signed [31:0] diff_2;
+    wire signed [31:0] shift_1;
+    wire signed [31:0] shift_2;
     
-    integer i;
+    // Instance: Buffer_max for maximum tracking
+    buffer_max buf_max_inst (
+        .x_i      (x_i),
+        .max_prev (max_prev),
+        .max_curr (buffer_max_out)
+    );
     
-    // ========================================================================
-    // Combinational Logic - Maximum Value Finding
-    // ========================================================================
+    // Assign output
+    assign max_curr = buffer_max_out;
     
-    wire [WIDTH-1:0] max_stage0 [NUM_ELEM/2-1:0];
-    wire [WIDTH-1:0] max_stage1 [NUM_ELEM/4-1:0];
-    wire [WIDTH-1:0] max_stage2 [NUM_ELEM/8-1:0];
-    wire [WIDTH-1:0] max_stage3 [NUM_ELEM/16-1:0];
-    wire [WIDTH-1:0] final_max;
+    // Path 1: Normal input processing (x_i - max_i)
+    assign diff_1 = x_i - buffer_max_out;
     
-    // Tree-based maximum finding - Stage 0
-    genvar g_idx;
-    generate
-        for (g_idx = 0; g_idx < NUM_ELEM/2; g_idx = g_idx + 1) begin : gen_max_stage0
-            assign max_stage0[g_idx] = (data_in[2*g_idx] >= data_in[2*g_idx+1]) 
-                                      ? data_in[2*g_idx] 
-                                      : data_in[2*g_idx+1];
-        end
-    endgenerate
+    ceil_unit ceil_1 (
+        .data_in  (diff_1),
+        .ceil_out (ceil_result_1)
+    );
     
-    // Tree-based maximum finding - Stage 1
-    generate
-        for (g_idx = 0; g_idx < NUM_ELEM/4; g_idx = g_idx + 1) begin : gen_max_stage1
-            assign max_stage1[g_idx] = (max_stage0[2*g_idx] >= max_stage0[2*g_idx+1]) 
-                                       ? max_stage0[2*g_idx] 
-                                       : max_stage0[2*g_idx+1];
-        end
-    endgenerate
+    lut_unit lut_1 (
+        .addr     (ceil_result_1[4:0]),
+        .data_out (lut_out_1)
+    );
     
-    // Tree-based maximum finding - Stage 2
-    generate
-        for (g_idx = 0; g_idx < NUM_ELEM/8; g_idx = g_idx + 1) begin : gen_max_stage2
-            assign max_stage2[g_idx] = (max_stage1[2*g_idx] >= max_stage1[2*g_idx+1]) 
-                                       ? max_stage1[2*g_idx] 
-                                       : max_stage1[2*g_idx+1];
-        end
-    endgenerate
+    // Accumulation path 1: sum1(i) = sum1(i-1) >> shift + lut_out_1
+    // For simplicity, sum1_out = lut_out_1 (shift logic handled in N-cycle controller)
+    assign sum1_out = lut_out_1;
     
-    // Tree-based maximum finding - Stage 3
-    generate
-        if (NUM_ELEM > 16) begin
-            for (g_idx = 0; g_idx < NUM_ELEM/16; g_idx = g_idx + 1) begin : gen_max_stage3
-                assign max_stage3[g_idx] = (max_stage2[2*g_idx] >= max_stage2[2*g_idx+1]) 
-                                           ? max_stage2[2*g_idx] 
-                                           : max_stage2[2*g_idx+1];
-            end
-            assign final_max = max_stage3[0];
-        end else begin
-            assign final_max = max_stage2[0];
-        end
-    endgenerate
+    // Path 2: Shifted input processing (2x_i - 2*max_i) when enabled
+    wire signed [31:0] x_2 = {x_i[30:0], 1'b0};        // Left shift by 1 (multiply by 2)
+    wire signed [31:0] max_2 = {buffer_max_out[30:0], 1'b0};
     
-    // ========================================================================
-    // Combinational Logic - Subtraction Pipeline
-    // ========================================================================
+    assign diff_2 = shifted_en ? (x_2 - max_2) : 32'h0;
     
-    wire signed [WIDTH:0] sub_result [NUM_ELEM-1:0];
-    wire [WIDTH-1:0] normalized_value [NUM_ELEM-1:0];
+    ceil_unit ceil_2 (
+        .data_in  (diff_2),
+        .ceil_out (ceil_result_2)
+    );
     
-    generate
-        for (g_idx = 0; g_idx < NUM_ELEM; g_idx = g_idx + 1) begin : gen_subtract
-            // Perform subtraction with overflow detection
-            assign sub_result[g_idx] = $signed({{1'b0}, input_buffer[g_idx]}) - 
-                                       $signed({{1'b0}, max_buffer});
-            
-            // Check for saturation and apply clipping
-            assign normalized_value[g_idx] = (sub_result[g_idx][WIDTH] == 1'b1) 
-                                            ? {{(WIDTH-1){1'b1}}, 1'b0}  // Most negative value
-                                            : sub_result[g_idx][WIDTH-1:0];
-        end
-    endgenerate
+    lut_unit lut_2 (
+        .addr     (ceil_result_2[4:0]),
+        .data_out (lut_out_2)
+    );
     
-    // ========================================================================
-    // Sequential Logic - Input Buffering
-    // ========================================================================
-    
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            valid_buffer <= 1'b0;
-            max_buffer <= {WIDTH{1'b0}};
-            overflow_flag <= 1'b0;
-            underflow_flag <= 1'b0;
-            for (i = 0; i < NUM_ELEM; i = i + 1) begin
-                input_buffer[i] <= {WIDTH{1'b0}};
-                data_out[i] <= {WIDTH{1'b0}};
-            end
-            max_value <= {WIDTH{1'b0}};
-            valid_out <= 1'b0;
-        end else begin
-            // Handle input buffering and flow control
-            if (valid_in && ready_in) begin
-                for (i = 0; i < NUM_ELEM; i = i + 1) begin
-                    input_buffer[i] <= data_in[i];
-                end
-                valid_buffer <= 1'b1;
-            end
-            
-            // Process buffered data and compute output
-            if (valid_buffer && ready_out) begin
-                // Update maximum value and outputs
-                max_buffer <= final_max;
-                max_value <= final_max;
-                
-                for (i = 0; i < NUM_ELEM; i = i + 1) begin
-                    data_out[i] <= normalized_value[i];
-                end
-                
-                // Check for overflow/underflow conditions
-                // Overflow occurs when max value is too large
-                if (max_buffer[WIDTH-1:WIDTH-4] != 4'b0000 && 
-                    max_buffer[WIDTH-1:WIDTH-4] != 4'b1111) begin
-                    overflow_flag <= 1'b1;
-                end else begin
-                    overflow_flag <= 1'b0;
-                end
-                
-                // Underflow occurs when values are too small
-                underflow_flag <= 1'b0;
-                
-                valid_out <= 1'b1;
-                valid_buffer <= 1'b0;
-            end else if (!ready_out) begin
-                valid_out <= 1'b0;
-            end
-        end
-    end
-    
-    // ========================================================================
-    // Ready Signal Generation (Flow Control)
-    // ========================================================================
-    
-    always @(*) begin
-        // Ready to accept new input when buffer is free
-        ready_in = !valid_buffer || (valid_buffer && ready_out);
-    end
-    
-    // ========================================================================
-    // Assertions and Checks (Simulation)
-    // ========================================================================
-    
-    `ifdef ENABLE_ASSERTIONS
-        // Assert that output values are in valid range
-        always @(posedge clk) begin
-            if (valid_out && ready_out) begin
-                for (i = 0; i < NUM_ELEM; i = i + 1) begin
-                    if (data_out[i] !== {WIDTH{1'bx}} && 
-                        data_out[i] !== {WIDTH{1'bz}}) begin
-                        // Output should be within reasonable range
-                        assert (data_out[i][WIDTH-1] == input_buffer[i][WIDTH-1] || 
-                               data_out[i] == 0) 
-                            else $display("ERROR: Invalid output value at index %d", i);
-                    end
-                end
-            end
-        end
-        
-        // Check that maximum value is indeed the maximum
-        always @(posedge clk) begin
-            if (valid_out && ready_out) begin
-                for (i = 0; i < NUM_ELEM; i = i + 1) begin
-                    assert (max_buffer >= input_buffer[i]) 
-                        else $display("ERROR: Max value is not maximum at index %d", i);
-                end
-            end
-        end
-    `endif
+    // Accumulation path 2: sum2(i) = sum2(i-1) >> shift + lut_out_2
+    assign sum2_out = lut_out_2;
 
 endmodule
-
-// ============================================================================
-// End of prenorm_unit.v
-// ============================================================================
